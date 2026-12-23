@@ -110,8 +110,32 @@ python -c "from reviewer.llm import ask_ollama; print(ask_ollama('Say hi in 5 wo
 ```
 Expected: a short greeting (the first call is slow while the model loads into memory).
 
-### Put M1 and M2 together by hand
-Ask the model to review the `discount` function from the Block B example:
+### Put M1 and M2 together by hand (USE THIS FILE VERSION, not the one-liner below it)
+PowerShell mangles the quote marks inside a long `python -c "..."` one-liner (you got `SyntaxError: unterminated string literal`). A small file avoids the problem. Create **`try_review.py`** in the repo root (a throwaway file: do NOT commit it, delete it afterwards):
+```python
+from reviewer.llm import ask_ollama
+
+CODE = '''def discount(price, percent):
+    if percent > 100:
+        raise ValueError("percent too big")
+    return price - price * percent // 100
+'''
+
+question = "Find real bugs in this Python function. Be brief.\n\n" + CODE
+print(ask_ollama(question))
+```
+| Line | Meaning |
+|---|---|
+| `from reviewer.llm import ask_ollama` | Reuse the function from `llm.py`. |
+| `CODE = '''...'''` | Triple single quotes make a multi-line string, and double quotes inside it need no escaping. This is the function we want reviewed. |
+| `question = "..." + CODE` | The instruction, two newlines (`\n\n`), then the code, joined with `+`. |
+| `print(ask_ollama(question))` | Send it and show the answer. |
+
+Run it from the repo root: `python try_review.py`
+
+**What I got with `gemma3:1b`:** it did point at `// 100` (integer division truncates), which is the real bug. But it also listed "no docstring" and "no return type" as bugs, and "does not validate input", which are not bugs. A small model mixes one real finding with noise. This is exactly why the project has strict output rules and checks.
+
+Old one-liner version (breaks in PowerShell, kept for reference):
 ```powershell
 python -c "from reviewer.llm import ask_ollama; code = 'def discount(price, percent):\n    if percent > 100:\n        raise ValueError(\"percent too big\")\n    return price - price * percent // 100'; print(ask_ollama('Find real bugs in this Python function. Be brief.\n\n' + code))"
 ```
