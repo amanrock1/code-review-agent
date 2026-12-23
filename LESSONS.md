@@ -5,7 +5,141 @@ All paths are in quotes because the folder name `project aiml` has a space.
 
 ---
 
-## M1, Block B: from changed lines to full changed functions (CURRENT)
+## M2, Block A: talking to an LLM with a raw HTTP call (CURRENT, start after M1 is merged)
+
+### Finish M1 first (3 minutes)
+Your state: PR #3 (`diff-parser`) is still open, and `changed-functions` is pushed but has no PR yet. `LESSONS.md` also has uncommitted edits. In order:
+```powershell
+cd "C:\Users\Asus\Documents\project aiml\code-review-agent"
+git add LESSONS.md
+git commit -m "Update lessons"
+git push
+```
+1. On GitHub merge **PR #3** (`diff-parser`) first: open it, wait for the green check, **Merge pull request**.
+2. Open a PR for `changed-functions` (**Compare & pull request**), green check, **Merge**.
+3. Back in the terminal:
+```powershell
+git checkout main
+git pull
+git checkout -b llm-call
+```
+Expected from `git pull`: it lists `reviewer/diff_parser.py`, `reviewer/functions.py` and both test files. M1 is then finished.
+
+### M2 knowledge check (answer in one line each, a guess is fine)
+1. What do you think an LLM does when you send it text? What does it produce?
+2. What is a "token"? 
+3. What does "temperature" do, if you have seen that word?
+4. Why might an LLM say something that is false but sounds confident?
+
+### Concepts (short version)
+- **LLM (large language model):** a program that reads text and predicts what text should come next, one small piece at a time. Analogy: phone autocomplete, but trained on a huge amount of text, so its guesses are good enough to write code and explanations.
+- **Token:** the small piece of text a model reads and writes. A token is a word or part of a word. Rule of thumb: about 4 characters of English, so 100 tokens is roughly 75 words. Costs and limits are counted in tokens.
+- **Context window:** the most tokens a model can handle in one go (your prompt plus its answer together). Too long a prompt and the model cannot read it all. This is why we send one changed function, not the whole repo.
+- **Temperature:** how adventurous the next-token choice is. 0 means "always pick the most likely token" (repeatable, best for reviewing code). Higher values mean more random, more creative.
+- **Prompt and messages:** you send a list of messages, each with a `role`: `system` (standing instructions: "you are a strict code reviewer"), `user` (your request), `assistant` (the model's earlier replies).
+- **Hallucination:** the model states something false confidently, because it predicts plausible text, it does not look facts up. This is the main enemy of the whole project (M3 builds checks against it).
+- **Ollama:** a program that runs open models on your own computer and offers a small web server at `http://localhost:11434`. Our Python code talks to it with the same kind of HTTP request as the GitHub API call you made in M-1.
+
+### Setup
+1. Start the **Ollama** app from the Windows Start menu (it runs in the system tray). Check the server is up:
+   ```powershell
+   Invoke-RestMethod http://localhost:11434
+   ```
+   Expected: `Ollama is running`.
+2. Download a small model (a few GB, once). `qwen2.5-coder:3b` is a small model trained for code. Other options are at https://ollama.com/library; pick a different small one if your computer is slow or short on disk.
+   ```powershell
+   ollama pull qwen2.5-coder:3b
+   ollama list
+   ```
+   Expected: the model name appears in the list.
+3. Install the HTTP library in the project's venv:
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   python -m pip install httpx
+   ```
+   Expected: ends with `Successfully installed ... httpx-...`.
+
+### What the request looks like (raw HTTP, no library magic)
+You send a `POST` to `http://localhost:11434/api/chat` with a JSON body:
+```json
+{
+  "model": "qwen2.5-coder:3b",
+  "messages": [{"role": "user", "content": "Say hi in 5 words"}],
+  "stream": false,
+  "options": {"temperature": 0}
+}
+```
+The reply is JSON too. The part we need is `message.content`, the model's text.
+(`"stream": false` means "send the whole answer at once", not word by word.)
+Official reference: https://github.com/ollama/ollama/blob/main/docs/api.md. I have not run this against your Ollama yet (it was not running when I checked), so if a field name differs, the error will say so and we fix it from the docs.
+
+### File to type: `reviewer/llm.py`
+```python
+import httpx
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+
+
+def ask_ollama(prompt: str, model: str = "qwen2.5-coder:3b") -> str:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {"temperature": 0},
+    }
+    response = httpx.post(OLLAMA_URL, json=payload, timeout=120)
+    response.raise_for_status()
+    return response.json()["message"]["content"]
+```
+| Line | Meaning |
+|---|---|
+| `import httpx` | The HTTP library you used in M-1. |
+| `OLLAMA_URL = "..."` | The address of the chat endpoint. CAPITALS by convention: a constant that never changes. |
+| `def ask_ollama(prompt: str, model: str = "qwen2.5-coder:3b") -> str:` | Takes the text to send and (optionally) a model name, a default argument like `min_len=4` in M-1. Returns the model's answer as text. |
+| `payload = {...}` | The JSON body, built as a Python dict. |
+| `"messages": [{"role": "user", "content": prompt}]` | A list with one message from the user. Later we add a `system` message here. |
+| `"stream": False` | Python's `False` becomes JSON `false`: give the whole answer at once. |
+| `"options": {"temperature": 0}` | Temperature 0: the most predictable answers. |
+| `response = httpx.post(OLLAMA_URL, json=payload, timeout=120)` | Sends a POST. `json=payload` turns the dict into JSON text and adds the header saying it is JSON. `timeout=120` waits up to 120 seconds: httpx's default is 5 seconds, far too short for a model that is thinking. |
+| `response.raise_for_status()` | Raises an error for 404, 500 etc. (as in M-1) instead of silently carrying on. |
+| `return response.json()["message"]["content"]` | `.json()` turns the reply into a dict; then pick the `message`, then its `content`. |
+
+Try it:
+```powershell
+python -c "from reviewer.llm import ask_ollama; print(ask_ollama('Say hi in 5 words'))"
+```
+Expected: a short greeting (the first call is slow while the model loads into memory).
+
+### Put M1 and M2 together by hand
+Ask the model to review the `discount` function from the Block B example:
+```powershell
+python -c "from reviewer.llm import ask_ollama; code = 'def discount(price, percent):\n    if percent > 100:\n        raise ValueError(\"percent too big\")\n    return price - price * percent // 100'; print(ask_ollama('Find real bugs in this Python function. Be brief.\n\n' + code))"
+```
+Read the answer. Did it notice `//`? Run it twice. With temperature 0 you should get the same answer; without it, answers would vary.
+
+**What you will see, and why it matters:** the answer is free-form text. It may or may not mention the bug, and it may invent problems that are not there. We cannot feed free text into a program that must post on exact lines. Next block fixes that: ask for strict JSON and validate it with Pydantic.
+
+### Add to DECISIONS.md
+```markdown
+## LLM calls: raw `httpx` instead of an SDK (ollama / google-genai packages)
+Chose raw HTTP requests so I can see exactly what is sent and received, and so one small function can wrap both Ollama and Gemini.
+Trade-off: I write retries, error handling and response parsing myself, which an SDK would give me.
+```
+
+### Commit
+```powershell
+git add reviewer/llm.py DECISIONS.md LESSONS.md
+git commit -m "Add raw Ollama call"
+git push -u origin llm-call
+```
+Then PR, green check, merge (same routine).
+
+### Check question
+Why do we set temperature to 0 for code review? (Answer: we want the same input to give the same answer, so results are repeatable and measurable in M4. Creativity is not wanted when judging code.)
+
+---
+
+## M1, Block B: from changed lines to full changed functions (done after you merge it)
 
 ### First: finish Block A
 ```powershell
@@ -21,6 +155,49 @@ git checkout -b changed-functions
 
 ### Goal
 Block A told us WHICH LINES changed. The reviewer also needs the WHOLE FUNCTION around each changed line, because the LLM cannot judge `x = 1` without seeing the function it lives in.
+
+### A concrete example (run with the real code)
+`shop.py` after the PR:
+```python
+def total(prices):                                   # line 1
+    result = 0
+    for p in prices:
+        result += p
+    return result                                    # line 5
+
+
+def discount(price, percent):                        # line 8
+    if percent > 100:                                # line 9
+        raise ValueError("percent too big")          # line 10  changed
+    return price - price * percent // 100            # line 11  changed ("/" became "//")
+
+
+def greet(name):                                     # line 14
+    return "Hi " + name
+```
+The PR's diff:
+```
+@@ -8,4 +8,4 @@
+ def discount(price, percent):
+     if percent > 100:
+-        raise ValueError("too big")
+-    return price - price * percent / 100
++        raise ValueError("percent too big")
++    return price - price * percent // 100
+```
+- **Block A** (`parse_diff`) turns the diff text into `{'shop.py': [10, 11]}`. Two numbers: not enough to review anything.
+- **Block B** (`functions_in_diff`) opens `shop.py`, asks `ast` where each function starts and ends, and finds lines 10 and 11 are inside `discount` (lines 8 to 11). It returns the name `discount`, the range `8 11`, and the full text:
+  ```
+  def discount(price, percent):
+      if percent > 100:
+          raise ValueError("percent too big")
+      return price - price * percent // 100
+  ```
+- `total` and `greet` are NOT returned: nothing in them changed.
+
+**Why it matters:** the LLM will read this function text. Seeing only `// 100` on one line, it cannot tell what the code should do. Seeing the whole function, it can notice that `//` is integer division and rounds the discount down, which is probably a bug.
+
+Pipeline so far: diff text -> changed line numbers (Block A) -> whole changed functions (Block B) -> send to the LLM (M2).
 
 ### New concepts
 
