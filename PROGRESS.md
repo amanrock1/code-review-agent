@@ -1,6 +1,6 @@
 # PROGRESS
 
-## Current position
+## Exact next step
 **Milestone M-1 (Python and tools basics), step 4 of 5: first real API call.**
 Last session: 2026-12-11. Resumed: 2026-12-23.
 
