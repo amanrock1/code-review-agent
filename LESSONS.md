@@ -5,7 +5,258 @@ All paths are in quotes because the folder name `project aiml` has a space.
 
 ---
 
-## M1, Block A: the diff parser (CURRENT)
+## M1, Block B: from changed lines to full changed functions (CURRENT)
+
+### First: finish Block A
+```powershell
+Remove-Item real.diff
+```
+Block A is already pushed on branch `diff-parser`. On GitHub open the PR (**Compare & pull request**), wait for the green `hello` check, **Merge pull request**. Then:
+```powershell
+git checkout main
+git pull
+git checkout -b changed-functions
+```
+(Your parser printed `{'PROGRESS.md': [3]}` for the real PR #2 diff. That is correct: one line was added, new-file line 3.)
+
+### Goal
+Block A told us WHICH LINES changed. The reviewer also needs the WHOLE FUNCTION around each changed line, because the LLM cannot judge `x = 1` without seeing the function it lives in.
+
+### New concepts
+
+**AST (Abstract Syntax Tree).** When Python runs your code, it first turns the text into a tree of parts: a file contains functions, a function contains statements, a statement contains expressions. Analogy: the table of contents of a book (parts > chapters > sections), but for code. Python's built-in `ast` module gives us this tree, so we can ask "which function spans lines 3 to 5?" without guessing from the text.
+
+**Nodes and line numbers.** Every function in the tree is a node of type `ast.FunctionDef` (or `ast.AsyncFunctionDef` for `async def`). It has:
+- `node.name`: the function's name
+- `node.lineno`: the line where it starts (the `def` line)
+- `node.end_lineno`: the line where it ends
+
+So "line N is inside function f" means `f.lineno <= N <= f.end_lineno`. (Python lets you chain comparisons like that.)
+
+**Methods and nested functions.** A method inside a class is also a `FunctionDef`. A function defined inside another function is also a `FunctionDef`, so one changed line can sit inside TWO functions. We choose the **innermost** one (the one that starts latest), because it is the most specific code the change belongs to.
+
+### What you write
+
+**File 1: `reviewer/functions.py`** (type it yourself)
+```python
+import ast
+from pathlib import Path
+
+from reviewer.diff_parser import parse_diff
+
+
+def changed_functions(source: str, changed_lines: list[int]) -> list[tuple[str, int, int, str]]:
+    tree = ast.parse(source)
+    functions = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(node)
+
+    found = {}
+    for n in changed_lines:
+        best = None
+        for f in functions:
+            if f.lineno <= n <= f.end_lineno:
+                if best is None or f.lineno > best.lineno:
+                    best = f
+        if best is not None:
+            found[best.lineno] = best
+
+    lines = source.splitlines()
+    result = []
+    for start in sorted(found):
+        f = found[start]
+        text = "\n".join(lines[f.lineno - 1 : f.end_lineno])
+        result.append((f.name, f.lineno, f.end_lineno, text))
+    return result
+
+
+def functions_in_diff(diff_text: str, repo_dir: str) -> dict[str, list[tuple[str, int, int, str]]]:
+    result = {}
+    for path, lines in parse_diff(diff_text).items():
+        if path.endswith(".py"):
+            source = (Path(repo_dir) / path).read_text(encoding="utf-8")
+            result[path] = changed_functions(source, lines)
+    return result
+```
+
+### Line by line: `changed_functions`
+| Line | Meaning |
+|---|---|
+| `import ast` | Loads Python's built-in syntax-tree tool. |
+| `from pathlib import Path` | `Path` is Python's tool for file paths. It joins paths with `/` and reads files, and it works on Windows and Linux. |
+| `from reviewer.diff_parser import parse_diff` | Reuses the parser from Block A. Code written once, used again. |
+| `def changed_functions(source: str, changed_lines: list[int]) -> list[tuple[str, int, int, str]]:` | Input: the whole text of a Python file, and the line numbers that changed. Output: a list of tuples. A tuple is a fixed group of values; here each is `(name, start line, end line, full text)`. |
+| `tree = ast.parse(source)` | Turns the text into the syntax tree. It raises `SyntaxError` if the file isn't valid Python. |
+| `functions = []` | An empty list to collect every function in the file. |
+| `for node in ast.walk(tree):` | `ast.walk` visits every node in the tree, at every depth (including methods and nested functions). |
+| `if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):` | `isinstance(x, T)` asks "is x of type T?". Giving a tuple of types means "any of these". Everything that is not a function (classes, imports, ...) is skipped. |
+| `functions.append(node)` | Keep this function node. |
+| `found = {}` | A dict: start line of a function -> its node. Using the start line as the key means the same function can only be stored once, even if 5 of its lines changed. |
+| `for n in changed_lines:` | Take each changed line number `n` in turn. |
+| `best = None` | "No function found yet for this line." |
+| `for f in functions:` | Check every function. |
+| `if f.lineno <= n <= f.end_lineno:` | Is line `n` inside this function? |
+| `if best is None or f.lineno > best.lineno:` | Keep it if we have nothing yet, or if it starts LATER than the current best. Later start = more deeply nested = innermost. |
+| `best = f` | Remember this function. |
+| `if best is not None:` | Some lines (imports, module-level code) are not in any function; skip those. |
+| `found[best.lineno] = best` | Store it. Storing the same key twice just overwrites, so duplicates vanish. |
+| `lines = source.splitlines()` | The file as a list of lines. Index 0 is line 1. |
+| `result = []` | The list we will return. |
+| `for start in sorted(found):` | Loop over the start lines in increasing order, so the output follows the file order. |
+| `f = found[start]` | Look the node up again. |
+| `text = "\n".join(lines[f.lineno - 1 : f.end_lineno])` | Slicing `lines[a:b]` takes items from index `a` up to but NOT including `b`. Line numbers start at 1 but list indexes at 0, so the start is `lineno - 1`; the end `end_lineno` works as is. `"\n".join(...)` glues the lines back together with newlines. |
+| `result.append((f.name, f.lineno, f.end_lineno, text))` | Add one tuple (note the double brackets: `append(...)` around a tuple `(...)`). |
+| `return result` | Done. |
+
+### Line by line: `functions_in_diff`
+| Line | Meaning |
+|---|---|
+| `def functions_in_diff(diff_text: str, repo_dir: str) -> dict[...]:` | Input: the diff text, and the folder where the repo's new files are checked out. Output: file path -> list of changed functions. |
+| `for path, lines in parse_diff(diff_text).items():` | Runs Block A's parser. `.items()` gives each key AND value of the dict, so we get the file path and its changed lines together. |
+| `if path.endswith(".py"):` | Only Python files can be parsed with `ast`. README changes etc. are skipped. |
+| `source = (Path(repo_dir) / path).read_text(encoding="utf-8")` | `Path(repo_dir) / path` joins the folder and the file path (the `/` is Path's join operator). `.read_text(...)` reads the whole file as a string. This is the NEW version of the file, the one our line numbers refer to. |
+| `result[path] = changed_functions(source, lines)` | Block B's function does the real work for each file. |
+
+### File 2: `tests/test_functions.py`
+```python
+from reviewer.functions import changed_functions, functions_in_diff
+
+SOURCE = """import os
+
+def one():
+    x = 1
+    return x
+
+
+def two():
+    return 2
+
+
+class Box:
+    def size(self):
+        return 3
+
+
+def outer():
+    def inner():
+        return 4
+    return inner()
+"""
+
+GREET_NEW = """def greet(name):
+    if not name:
+        return "Hello stranger"
+    return "Hello " + name
+
+
+def add(a, b):
+    return a + b
+"""
+
+GREET_DIFF = """diff --git a/greet.py b/greet.py
+--- a/greet.py
++++ b/greet.py
+@@ -1,6 +1,8 @@
+ def greet(name):
+-    return "Hello " + name
++    if not name:
++        return "Hello stranger"
++    return "Hello " + name
+ 
+ 
+ def add(a, b):
+     return a + b
+"""
+
+
+def test_line_inside_function():
+    result = changed_functions(SOURCE, [4])
+    assert result == [("one", 3, 5, "def one():\n    x = 1\n    return x")]
+
+
+def test_line_outside_any_function():
+    assert changed_functions(SOURCE, [1]) == []
+
+
+def test_two_lines_same_function_gives_one_result():
+    result = changed_functions(SOURCE, [4, 5])
+    assert len(result) == 1
+    assert result[0][0] == "one"
+
+
+def test_two_different_functions():
+    names = [r[0] for r in changed_functions(SOURCE, [4, 9])]
+    assert names == ["one", "two"]
+
+
+def test_method_in_class():
+    assert changed_functions(SOURCE, [14])[0][0] == "size"
+
+
+def test_nested_function_gives_innermost():
+    assert changed_functions(SOURCE, [19])[0][0] == "inner"
+
+
+def test_functions_in_diff(tmp_path):
+    (tmp_path / "greet.py").write_text(GREET_NEW, encoding="utf-8")
+    result = functions_in_diff(GREET_DIFF, str(tmp_path))
+    assert list(result) == ["greet.py"]
+    assert result["greet.py"][0][:3] == ("greet", 1, 4)
+```
+(The blank-looking context lines inside `GREET_DIFF` must again contain exactly one space.)
+
+### Line numbers of `SOURCE` (count them, this is what the tests rely on)
+| Line | Code |
+|---|---|
+| 1 | `import os` |
+| 3-5 | `def one(): ... return x` |
+| 8-9 | `def two(): return 2` |
+| 12-14 | `class Box:` with method `size` on 13-14 |
+| 17-20 | `def outer():` containing `def inner():` on 18-19 |
+
+### What each test proves
+| Test | Why it matters |
+|---|---|
+| `test_line_inside_function` | Basic case: line 4 gives function `one` (lines 3-5) and its full text. |
+| `test_line_outside_any_function` | Line 1 is `import os`, not in a function: empty list, no crash. |
+| `test_two_lines_same_function_gives_one_result` | Lines 4 and 5 are both in `one`: it must appear ONCE (the dict key does this). |
+| `test_two_different_functions` | Lines 4 and 9 give `one` and `two`, in file order. `[r[0] for r in ...]` is a list comprehension: "build a list by taking `r[0]`, the name, from each result". |
+| `test_method_in_class` | A method is found by name too. |
+| `test_nested_function_gives_innermost` | Line 19 is inside `outer` AND `inner`; we want `inner`. |
+| `test_functions_in_diff` | End to end: the diff plus a real file on disk. `tmp_path` is a pytest feature: a fresh empty temporary folder given to the test, deleted afterwards. `write_text` creates the file in it. `[:3]` slices the tuple to its first three items (name, start, end). Expected `("greet", 1, 4)`: lines 2-4, the changed ones, are inside `greet` which spans 1-4. |
+
+Run `python -m pytest`. Expected: `13 passed` (6 old + 7 new). I ran this exact code: 7 passed.
+
+### Real-world check (30 seconds)
+Ask your own parser code a question about itself:
+```powershell
+python -c "from reviewer.functions import changed_functions; src = open('reviewer/diff_parser.py', encoding='utf-8').read(); print(changed_functions(src, [20])[0][3])"
+```
+It should print the whole `parse_diff` function, because line 20 is inside it.
+
+### Add to DECISIONS.md (type this)
+```markdown
+## Finding functions: built-in `ast` instead of regex or a third-party parser
+Chose `ast` because it is built in and gives exact start and end lines for every function, including methods and nested functions. A regex on `def` lines would break on multi-line signatures and cannot find where a function ends.
+Trade-off: `ast.parse` fails on files with syntax errors, and only works for Python. When a changed line is in nested functions I return the innermost one, so the outer function's other code is not included.
+```
+
+### Commit
+```powershell
+git add reviewer tests DECISIONS.md LESSONS.md
+git commit -m "Find changed functions with ast"
+git push -u origin changed-functions
+```
+Then PR on GitHub, green check, merge, `git checkout main`, `git pull`.
+
+### Check question
+Why do we return the innermost function for a changed line, and what is the downside?
+(Answer: the innermost function is the most specific code the change belongs to, and the smallest piece the LLM has to read. The downside is that for a change inside a nested helper, the LLM does not see the outer function around it, which may hold important context. We can add that later if measurements show it matters.)
+
+---
+
+## M1, Block A: the diff parser (done)
 
 **Goal:** a function that reads the raw text of a PR diff and tells us which *new-file* line numbers were added in each file.
 We need new-file numbers because GitHub comments attach to lines of the new version of the file.
