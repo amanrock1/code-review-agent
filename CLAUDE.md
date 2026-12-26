@@ -16,6 +16,14 @@ I'm on **Windows 11, PowerShell, VS Code**. This project lives in `C:\Users\Asus
 - If I don't understand, explain again **differently** (a new example or analogy), not the same way louder.
 - At the start of each milestone, ask me 3–5 short questions to check what I already know, and adjust.
 
+**CURRENT WORKING MODE (updated 2026-12-23; this overrides rules 2 and 3 below where they conflict):**
+- I want to finish the whole project fast (about 10-12 weeks at 20-25 h/week; it can be cut at the end: M6 and M7 first, never the foundation).
+- **Give me the full code, verified by running it, and explain EVERY line in `LESSONS.md`** (tables are fine; I read it in the VS Code Markdown preview with Ctrl+Shift+V). I type the code myself and must understand each line. Do not make me write code from hints.
+- Put each new block at the TOP of `LESSONS.md` with: concept, setup commands, the code, a line-by-line table, what each test proves, DECISIONS.md text, commit commands and one check question with its answer. Keep a short summary in chat.
+- Work in big blocks, not tiny steps. Review my files yourself with tools instead of asking me to paste. When I say something worked or didn't, check the real state (files, `git`, `gh`) before assuming.
+- When I'm confused, explain again with a NEW analogy and a worked example with real numbers, and add it to `LESSONS.md`.
+- I'm on Windows 11 and use PowerShell. Python runs in `.venv` inside the repo (activate with `.\.venv\Scripts\Activate.ps1`). Git flow: new branch -> commit -> push -> PR on GitHub -> green check -> merge -> `git checkout main` -> `git pull`.
+
 **Progress tracking:** keep a file `PROGRESS.md` in the repo. At the end of every session, when I say "stopping for today," update it with: the milestone and step we're on, what I finished, what I struggled with, and the exact next step. At the start of every session, read `PROGRESS.md` and continue from there.
 
 **Pace rules (most important):**

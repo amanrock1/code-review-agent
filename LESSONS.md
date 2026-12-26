@@ -5,7 +5,316 @@ All paths are in quotes because the folder name `project aiml` has a space.
 
 ---
 
-## M2, Block A: talking to an LLM with a raw HTTP call (CURRENT, start after M1 is merged)
+## M2, Block B: strict JSON answers with Pydantic (CURRENT)
+
+### First: close Block A (your `llm-call` branch)
+Block A works (your `try_review.py` run returned an answer). Your commit `Add raw Ollama call` exists locally. Now:
+```powershell
+Remove-Item try_review.py
+git status --short
+```
+Expected: `CLAUDE.md` and `PROGRESS.md` listed as modified (those are the saved notes). Then:
+```powershell
+git add CLAUDE.md PROGRESS.md LESSONS.md DECISIONS.md
+git commit -m "Save notes"
+git push -u origin llm-call
+```
+On GitHub: open the PR for `llm-call`, wait for the green check, **Merge**. Then:
+```powershell
+git checkout main
+git pull
+git checkout -b structured-review
+python -m pip install pydantic
+```
+Expected: the last line ends with `Successfully installed ... pydantic-2...`.
+
+Notes from your last run: `Ctrl+C` (the `KeyboardInterrupt`) happened because the first call after a restart waits for the model to load; just be patient the first time. And `ollama serve` saying `Only one usage of each socket address` meant Ollama was already running, which is fine. Also: your answer differed from mine for the same prompt even though temperature is 0. Temperature 0 makes answers MOSTLY repeatable, not guaranteed identical (small numeric differences between runs). Keep this in mind for M4: we measure over many cases, never trust one run.
+
+### Goal
+Block A returned free text. A program cannot reliably read "1. Integer Division: ...". We need the model to answer in a fixed shape (JSON), and we need to check that shape in code.
+
+### Concepts
+- **Structured output:** asking the model for JSON with exact field names instead of free text.
+- **JSON schema:** a description of the allowed shape ("an object with a list called `findings`; each finding has these fields of these types"). Ollama accepts a schema in the request's `format` field and then only lets the model produce text that fits it. That guarantees valid JSON of the right SHAPE. It does NOT guarantee the content is true.
+- **Pydantic:** a library where you describe the shape as a Python class. It then checks incoming data against that class. Wrong or missing data raises a `ValidationError` instead of silently passing bad data deeper into the program. Analogy: a bouncer with a guest list.
+- **Why each field of a finding exists** (this is the M2 exit question):
+
+| Field | Why it exists |
+|---|---|
+| `type` | `bug`, `security` or `edge_case`. `Literal[...]` means only those three words are accepted, so the model cannot invent categories. |
+| `line` | Where the GitHub comment will go. In M3 we check this line really can receive a comment. |
+| `quote` | The offending code, copied exactly. In M3 we check the quote really appears in the code; a made-up quote means a made-up finding. |
+| `trigger` | A concrete input that breaks the code. Forces a specific, testable claim instead of "might be a problem". |
+| `expected` | What the code should do for that input. |
+| `actual` | What it really does. If `expected` and `actual` are the same or vague, the finding is junk. |
+
+- **One `Finding` model, not three:** bug, security and edge case have the same fields today, so one class with a `type` field is enough. We split it only if their fields start to differ (rule: no abstraction before it is needed).
+
+### Files to type
+
+**1. Replace `reviewer/llm.py`** (adds an optional `system` message, an optional `schema`, and a clear error when Ollama is off):
+```python
+import httpx
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+
+
+def ask_ollama(
+    prompt: str,
+    model: str = "gemma3:1b",
+    system: str | None = None,
+    schema: dict | None = None,
+) -> str:
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0},
+    }
+    if schema:
+        payload["format"] = schema
+
+    try:
+        response = httpx.post(OLLAMA_URL, json=payload, timeout=120)
+    except httpx.ConnectError:
+        raise RuntimeError("Cannot reach Ollama at " + OLLAMA_URL + ". Is it running?") from None
+    response.raise_for_status()
+    return response.json()["message"]["content"]
+```
+| Line | Meaning |
+|---|---|
+| `system: str \| None = None` | A new optional input. `str \| None` means "text or nothing"; `= None` means "nothing unless the caller gives it". Old calls without it still work. |
+| `schema: dict \| None = None` | Optional JSON schema (a dict). |
+| `messages = []` | Start an empty list of messages. |
+| `if system:` | True when `system` is not None and not empty. |
+| `messages.append({"role": "system", ...})` | The standing instructions go FIRST. |
+| `messages.append({"role": "user", ...})` | Then the actual request. |
+| `if schema: payload["format"] = schema` | Adds a new key to the dict only when a schema was given. `format` is Ollama's field for structured output. |
+| `try: response = httpx.post(...)` | Try the request. |
+| `except httpx.ConnectError:` | If the connection is refused (Ollama off, the error you saw), run this instead of crashing with 50 lines. |
+| `raise RuntimeError("Cannot reach ... Is it running?") from None` | Raise a short, clear error. `from None` hides the long original traceback. |
+| `response.raise_for_status()` / `return ...` | Same as before. |
+
+**2. New file `reviewer/review.py`:**
+```python
+from typing import Callable, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from reviewer.llm import ask_ollama
+
+
+class Finding(BaseModel):
+    type: Literal["bug", "security", "edge_case"]
+    line: int
+    quote: str = Field(min_length=1)
+    trigger: str = Field(min_length=1)
+    expected: str = Field(min_length=1)
+    actual: str = Field(min_length=1)
+
+
+class Review(BaseModel):
+    findings: list[Finding]
+
+
+SYSTEM_PROMPT = """You are a strict Python code reviewer.
+Report ONLY real defects that make the code give a wrong result or crash.
+Every finding must name a concrete input (trigger) that breaks the code, what the code should do (expected) and what it really does (actual).
+Do NOT report style, naming, missing docstrings, missing type hints, or missing input validation.
+Each line of the code is prefixed with its line number and a colon. In "line" give that number. In "quote" copy the offending code exactly, WITHOUT the number prefix.
+If you find no real defect, answer {"findings": []}."""
+
+
+def number_lines(code: str, start: int) -> str:
+    lines = code.splitlines()
+    return "\n".join(f"{start + i}: {text}" for i, text in enumerate(lines))
+
+
+def parse_review(text: str) -> Review:
+    return Review.model_validate_json(text)
+
+
+def review_function(
+    code: str,
+    start_line: int,
+    ask: Callable[..., str] = ask_ollama,
+    attempts: int = 2,
+) -> Review:
+    prompt = number_lines(code, start_line)
+    schema = Review.model_json_schema()
+    for _ in range(attempts):
+        answer = ask(prompt, system=SYSTEM_PROMPT, schema=schema)
+        try:
+            return parse_review(answer)
+        except ValidationError:
+            continue
+    return Review(findings=[])
+```
+| Line | Meaning |
+|---|---|
+| `from typing import Callable, Literal` | `Literal` = "only these exact values". `Callable` = the type hint for "a function". |
+| `from pydantic import BaseModel, Field, ValidationError` | The three Pydantic pieces we use. |
+| `class Finding(BaseModel):` | A class describing one finding. Inheriting from `BaseModel` gives it automatic checking. |
+| `type: Literal["bug", "security", "edge_case"]` | Field `type`; only these three words are allowed. |
+| `line: int` | Must be a whole number. |
+| `quote: str = Field(min_length=1)` | Must be text AND at least 1 character, so an empty string is rejected. Same for `trigger`, `expected`, `actual`. |
+| `class Review(BaseModel): findings: list[Finding]` | The whole answer: an object with one key, `findings`, a list of `Finding`s (possibly empty). |
+| `SYSTEM_PROMPT = """..."""` | The standing instructions. The key rules: only real defects, each with a concrete trigger, no style comments, copy the code exactly, and an empty list is a valid answer ("stay silent when unsure" from the project plan). |
+| `def number_lines(code, start):` | Puts real line numbers in front of the code so the model can report them. |
+| `lines = code.splitlines()` | The code as a list of lines. |
+| `f"{start + i}: {text}"` | An f-string: the line number, a colon, then the text. `start + i` is the real file line number. |
+| `for i, text in enumerate(lines)` | `enumerate` gives a counter `i` (0, 1, 2, ...) together with each item. |
+| `"\n".join(... for ... in ...)` | Builds all the numbered lines and glues them with newlines. |
+| `def parse_review(text) -> Review:` | Turns the model's text into a checked `Review`. |
+| `Review.model_validate_json(text)` | Pydantic: parse this JSON text AND check it against the class. Raises `ValidationError` if the text is not JSON, a field is missing or the wrong type, or `type` is not one of the three words. |
+| `ask: Callable[..., str] = ask_ollama` | The function used to talk to the model is a PARAMETER, defaulting to the real one. Tests pass a fake, so they need no Ollama. |
+| `attempts: int = 2` | One retry. |
+| `schema = Review.model_json_schema()` | Pydantic writes the JSON schema of our class for us. We send it to Ollama in `format`. One definition, used for generating AND checking. |
+| `for _ in range(attempts):` | Repeat up to 2 times. `_` is a throwaway name: we do not need the counter. |
+| `answer = ask(prompt, system=SYSTEM_PROMPT, schema=schema)` | Call the model. |
+| `try: return parse_review(answer)` | If valid, return immediately. |
+| `except ValidationError: continue` | If invalid, go to the next attempt. |
+| `return Review(findings=[])` | After 2 failures, give up with an EMPTY review. When unsure, say nothing. A wrong comment costs more than a missing one. |
+
+**3. New file `tests/test_review.py`:**
+```python
+import pytest
+from pydantic import ValidationError
+
+from reviewer.review import Review, number_lines, parse_review, review_function
+
+GOOD = """{"findings": [{"type": "bug", "line": 11, "quote": "price * percent // 100",
+"trigger": "price=9.99, percent=15", "expected": "8.4915", "actual": "8.99"}]}"""
+
+
+def test_number_lines():
+    assert number_lines("a\nb", 8) == "8: a\n9: b"
+
+
+def test_parse_valid_review():
+    review = parse_review(GOOD)
+    assert review.findings[0].line == 11
+    assert review.findings[0].type == "bug"
+
+
+def test_parse_empty_findings_is_valid():
+    assert parse_review('{"findings": []}') == Review(findings=[])
+
+
+def test_not_json_is_rejected():
+    with pytest.raises(ValidationError):
+        parse_review("here are some bugs: ...")
+
+
+def test_missing_field_is_rejected():
+    with pytest.raises(ValidationError):
+        parse_review('{"findings": [{"type": "bug", "line": 1}]}')
+
+
+def test_unknown_type_is_rejected():
+    bad = GOOD.replace('"bug"', '"style"')
+    with pytest.raises(ValidationError):
+        parse_review(bad)
+
+
+def test_empty_trigger_is_rejected():
+    bad = GOOD.replace('"price=9.99, percent=15"', '""')
+    with pytest.raises(ValidationError):
+        parse_review(bad)
+
+
+def test_retry_after_invalid_json():
+    answers = iter(["not json", GOOD])
+
+    def fake_ask(prompt, system=None, schema=None):
+        return next(answers)
+
+    review = review_function("code", 1, ask=fake_ask)
+    assert len(review.findings) == 1
+
+
+def test_gives_up_after_two_invalid_answers():
+    def fake_ask(prompt, system=None, schema=None):
+        return "still not json"
+
+    assert review_function("code", 1, ask=fake_ask) == Review(findings=[])
+```
+| Test | What it proves |
+|---|---|
+| `test_number_lines` | Numbering starts at the real file line (8, 9), not at 1. |
+| `test_parse_valid_review` | A correct answer becomes a `Review` whose fields we can read (`review.findings[0].line`). |
+| `test_parse_empty_findings_is_valid` | "Nothing found" is a legal answer, not an error. |
+| `test_not_json_is_rejected` | Plain prose raises `ValidationError`. `pytest.raises(X)` means "this block must raise X, or the test fails". |
+| `test_missing_field_is_rejected` | A finding without `quote`, `trigger` and so on is refused. |
+| `test_unknown_type_is_rejected` | `"style"` is not one of the three allowed types. `GOOD.replace(...)` makes a broken copy of the good answer. |
+| `test_empty_trigger_is_rejected` | `min_length=1` works: an empty trigger is refused. |
+| `test_retry_after_invalid_json` | `iter([...])` plus `next(...)` hands out the answers one by one: the first call returns junk, the second a good answer. The fake function replaces the real model. The result must be the good finding. |
+| `test_gives_up_after_two_invalid_answers` | Two junk answers end in an empty `Review`, not a crash. |
+
+The example in `GOOD` is accurate: `9.99 * 15 // 100` is `1.0` (floor division), so the code returns `9.99 - 1.0 = 8.99`, while the intended result is `9.99 - 1.4985 = 8.4915`.
+
+Run `python -m pytest`. Expected: `22 passed` (13 old + 9 new). I ran this exact code: 9 passed.
+
+### Run it for real
+Create/replace `try_review.py` (throwaway, do not commit):
+```python
+from reviewer.review import review_function
+
+CODE = '''def discount(price, percent):
+    if percent > 100:
+        raise ValueError("percent too big")
+    return price - price * percent // 100'''
+
+print(review_function(CODE, 8))
+```
+Run `python try_review.py`.
+
+### What I got, honestly (live, `gemma3:1b`)
+- With my strict prompt, the output was always valid JSON of the right shape (so the schema in `format` works on your Ollama), but it was `findings=[]` for ALL of: the `//` bug, `sum(nums) / len(nums)` on an empty list, `items[len(items)]` and an SQL string concatenation. It stayed silent even on real bugs.
+- With a looser prompt ("look for bugs"), it did report findings, but they were mostly junk: `quote` held a sentence instead of code, the clean `total()` function was flagged with `expected: '0', actual: '0'`, and `items[len(items)]` was described with a wrong `actual` (it really raises `IndexError`).
+
+This is a real, useful result:
+1. A strict prompt on a tiny model gives silence (it misses real bugs).
+2. A loose prompt gives confident nonsense (hallucinations).
+3. The schema fixes the SHAPE only. The M3 checks (is the `quote` really in the code? are `expected` and `actual` different?) are exactly what would catch the junk above.
+4. A bigger model will do better. That is why Block C adds Gemini behind the same function, and why `qwen2.5-coder:3b` is worth finishing downloading.
+
+### Add to DECISIONS.md
+```markdown
+## Structured output: Pydantic models + Ollama JSON schema instead of parsing free text
+Chose to ask the model for JSON that matches a Pydantic schema (sent in Ollama's `format` field) and to validate every answer. Free text cannot be turned into a comment on an exact line.
+Trade-off: the schema only guarantees the shape, not that the content is true; a small model may also answer `findings=[]` too often.
+
+## One `Finding` model with a `type` field instead of three classes
+Bug, security and edge-case findings share the same fields today (type, line, quote, trigger, expected, actual), so three classes would be duplication. Split later if the fields diverge.
+
+## Invalid model output: retry once, then return an empty review
+After two answers that fail validation we return no findings rather than guess. A wrong comment costs the user's trust; a missing one costs little.
+```
+
+### Commit
+```powershell
+git add reviewer/llm.py reviewer/review.py tests/test_review.py DECISIONS.md LESSONS.md
+git commit -m "Structured review output with Pydantic"
+git push -u origin structured-review
+```
+Then PR, green check, merge, `git checkout main`, `git pull`.
+
+### Check question
+What happens when the LLM returns invalid JSON, and why is an empty review the right last resort?
+(Answer: Pydantic raises `ValidationError`; we retry once because model output can vary; after two failures we return `Review(findings=[])`. Posting nothing is better than posting something unchecked, because a wrong comment erodes trust far more than a missed one.)
+
+### Next: Block C
+Gemini behind the same `ask` function (needs an API key stored in `.env`, never committed), then compare `gemma3:1b`, `qwen2.5-coder:3b` and Gemini on the same snippets.
+
+---
+
+## M2, Block A: talking to an LLM with a raw HTTP call (done after you merge it)
 
 ### Finish M1 first (3 minutes)
 Your state: PR #3 (`diff-parser`) is still open, and `changed-functions` is pushed but has no PR yet. `LESSONS.md` also has uncommitted edits. In order:
@@ -110,8 +419,32 @@ python -c "from reviewer.llm import ask_ollama; print(ask_ollama('Say hi in 5 wo
 ```
 Expected: a short greeting (the first call is slow while the model loads into memory).
 
-### Put M1 and M2 together by hand
-Ask the model to review the `discount` function from the Block B example:
+### Put M1 and M2 together by hand (USE THIS FILE VERSION, not the one-liner below it)
+PowerShell mangles the quote marks inside a long `python -c "..."` one-liner (you got `SyntaxError: unterminated string literal`). A small file avoids the problem. Create **`try_review.py`** in the repo root (a throwaway file: do NOT commit it, delete it afterwards):
+```python
+from reviewer.llm import ask_ollama
+
+CODE = '''def discount(price, percent):
+    if percent > 100:
+        raise ValueError("percent too big")
+    return price - price * percent // 100
+'''
+
+question = "Find real bugs in this Python function. Be brief.\n\n" + CODE
+print(ask_ollama(question))
+```
+| Line | Meaning |
+|---|---|
+| `from reviewer.llm import ask_ollama` | Reuse the function from `llm.py`. |
+| `CODE = '''...'''` | Triple single quotes make a multi-line string, and double quotes inside it need no escaping. This is the function we want reviewed. |
+| `question = "..." + CODE` | The instruction, two newlines (`\n\n`), then the code, joined with `+`. |
+| `print(ask_ollama(question))` | Send it and show the answer. |
+
+Run it from the repo root: `python try_review.py`
+
+**What I got with `gemma3:1b`:** it did point at `// 100` (integer division truncates), which is the real bug. But it also listed "no docstring" and "no return type" as bugs, and "does not validate input", which are not bugs. A small model mixes one real finding with noise. This is exactly why the project has strict output rules and checks.
+
+Old one-liner version (breaks in PowerShell, kept for reference):
 ```powershell
 python -c "from reviewer.llm import ask_ollama; code = 'def discount(price, percent):\n    if percent > 100:\n        raise ValueError(\"percent too big\")\n    return price - price * percent // 100'; print(ask_ollama('Find real bugs in this Python function. Be brief.\n\n' + code))"
 ```
